@@ -1,43 +1,39 @@
 # AI interaction model
 
-## Editing
+## AI Chat
 
-AI Edit accepts a natural-language instruction and returns structured `{"edits":[...]}` operations. The application validates the response against the active editing scope and applies the complete transaction atomically. Changes participate in undo/redo and are written to the workspace only when saved.
+AI Chat holds conversations with an OpenRouter model. Each message sends the model a workspace index, the conversation so far and the current interface selection: presentation, variant, language and slide. The index lists presentations with their variants and slides (titles in both languages and descriptions), scripts and recipes. Everything else, including facts, assets, sources and rendered slides, is read through tools when the model needs it.
 
-| View | Narrow scope | Broad scope |
-| --- | --- | --- |
-| Slides / Source | Current slide in both languages | Entire presentation and configuration |
-| Facts | Current table | All facts |
-| Assets | Current folder recursively | All assets |
-| Scripts | Current script | All scripts |
-| Recipes | Current recipe | All recipes |
+The **Allow Edit** toggle beside Send decides whether a message may change the workspace. It is off when the application starts and keeps its state between messages. Without it, the model has only reading tools. With it, the model also has `apply_edits`:
 
-Every request includes a compact workspace index, the requested editing target, and the current interface selection. The model can retrieve source files, metadata, styles, workspace diffs, and rendered slides on demand. Retrieval never expands the permitted editing scope. Source and rendered slide retrieval always provide both Portuguese and English.
+- Each call applies its operations to a temporary copy of the working state, in order and as one transaction. A failing operation leaves the copy unchanged and returns its error, so the model can correct the request.
+- Later reads, including rendered slides, see the copy, so the model can check its changes before answering.
+- When the answer is complete, all changes of the message become one Undo/Redo step in the working state, and the message records which files changed. Save is still required to write them to the workspace.
+- Stopping the request, a failure, or a change to the working state while the message is running discards the copy.
 
-The model returns targeted operations rather than complete replacement source files. It can apply provisional operations to an isolated editing state, then retrieve sources or rendered slides from that state and submit further operations. A final `{"edits": [...]}` response finishes the request; `{"edits": []}` is valid when provisional edits have already been applied. The entire result is committed to the session as one undoable change. Cancellation, validation failure, or an unsuccessful request discards the provisional state. A successful edit still requires **Save** to persist in the workspace. `studio/operations/catalog.py` defines editing operations; the implementations validate scope and contents. See [operations](operations.md).
+The model and reasoning effort are chosen per conversation. The token indicator shows the usage reported by the provider for the last request. Conversations can be named, branched and restored to an earlier message, and are stored per user in `user-data/<user>/chats.json`.
 
-## Chat
+## Recipes
 
-AI Chat is read-only. Both AI Chat and AI Edit receive a workspace index containing presentation, variant, slide, and script and recipe identifiers, names or titles, and descriptions. Slide titles are included in both languages. Facts and asset identifiers are not included in the initial index; the model can list them through `list_all_facts` and `list_all_assets`, then retrieve metadata using the prefix-aware tools. Detailed variant configurations, full slide source, styles, script source, and recipe instructions are retrieved when requested. The chat has no access to modifying operations or script execution. Each chat request also identifies the presentation, variant, language, and slide currently selected in the interface, if available. This selection does not add source or image content to the request.
+Running a recipe starts a new conversation named after it, with editing allowed, whose first message carries the recipe's current instructions. It uses the model and reasoning effort selected in AI Chat. A recipe can therefore change any presentation, fact, asset, script or recipe, as one Undo/Redo step.
 
-## Recipe execution
+## Tools
 
-Recipes store instructions and metadata in the workspace and may be created or edited manually or through AI Edit. A recipe run is initiated by the user in the Recipes tab. Before running it, the dialog explains that the model can modify any presentation and slide and all facts, assets, scripts, recipes and other supported resources. The user chooses the OpenRouter model and reasoning effort for the run.
+Tools are defined in `studio/ai/tools/` and listed, with every edit operation, in [AI tools](ai-tools.md). Reading tools take registered identifiers, except `read_workspace_diff`, which takes workspace-relative paths; none gives access to other files. `read_workspace_diff` compares the working state with the last Save or with the previous Undo/Redo state; during an editing message it includes the message's changes. Notes can be read but not changed.
 
-The recipe text is supplied as the instruction in an ordinary AI editing request, together with the compact workspace index and current UI selection. The model retrieves resources, including saved-state and previous-state diffs, on demand and may apply provisional edits before responding. Presentation and slide operations identify their presentation, so one run can change multiple presentations and resource types. The validated changes are committed together as one Undo/Redo step, or discarded on cancellation or failure. Executing a recipe cannot run Python scripts or access arbitrary filesystem paths through the AI tools.
+Slide-image tools render a slide or presentation in both languages, including hidden slides, convert the pages to JPEG images and send them in the next message. They require a model that accepts images, Chromium or Chrome, and `pdftoppm`.
 
-## Retrieval
+A message allows up to 48 rounds of tool calls and 160 calls in total; a read repeated more than three times with the same arguments is refused. Tool errors are returned to the model as results.
 
-Read-only tools are defined in `studio/operations/retrieval.py` and described in [operations](operations.md). The model selects tools, supplies registered resource identifiers (or workspace-relative paths for diff retrieval), and receives the corresponding content. Tool calls are processed in rounds; valid requests do not grant filesystem access outside the specified resource types. A retrieval error is returned as a tool result, allowing the model to correct its request. System instructions ask the model to avoid redundant retrievals and use tools efficiently.
+## Harness
 
-The `read_workspace_diff` tool compares the working state to the last saved workspace (`against="saved"`, the default) or to the previous undo/redo state (`against="previous"`). Without a path it returns only the names of changed files; a relative file or folder path retrieves matching unified diffs. In an editing session, it reads provisional changes without altering the comparison baseline from the original workspace. AI Chat has the same read-only diff tool as AI Edit and Recipes.
+The text the model receives lives in `studio/ai/prompts/`:
 
-Slide-image tools render Quarto/Reveal.js in both languages, convert the resulting PDF pages into JPEG images, and supply those images in a subsequent multimodal message. This requires a vision-capable OpenRouter model, a local Chromium/Chrome executable, and `pdftoppm`. Any hidden slides remain available for retrieval. Assets are represented through textual metadata.
+- `system/` holds the parts of the system prompt: `application.md` and `conversation.md`, followed by `editing.md` or `reading.md` depending on Allow Edit.
+- `messages/` holds the templates that frame messages, such as the workspace index, the interface selection and the first message of a recipe run.
 
-Requests are streamed, and the user can stop generation. AI Edit also exposes `apply_provisional_edits` in addition to the read-only retrieval tools. AI Chat has no editing tools. A tool loop allows up to 48 model rounds and 160 retrieval calls; repeated identical requests are curtailed to prevent loops. Individual retrieval responses are not shortened by character count. Actual provider context and output constraints remain applicable.
+Placeholders of the form `${name}` are filled by `studio/ai/harness.py` with values the code defines, such as the application name, the languages and the tool limits. Tool and operation descriptions are written next to their definitions.
 
-## Model settings and privacy
+## Privacy
 
-AI Edit and AI Chat each have independent model and reasoning-effort settings. Chats retain their selections. Chat token indicators use provider-reported usage rather than estimates.
-
-Workspace context is transmitted only when the user submits an AI request. OpenRouter and the model provider receive the workspace index, requests, retrieved sources and any rendered slides the model requests. The terminal may display model-provided reasoning.
+Workspace content is sent only when the user sends a message or runs a recipe. OpenRouter and the model provider receive the workspace index, the conversation, the content the model reads and any rendered slides it requests. The terminal may display model-provided reasoning.

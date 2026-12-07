@@ -77,7 +77,7 @@ function confirmDiscardFactDraft() {
 }
 
 function openFactCategory(category) {
-  if (ui.mainMode === 'facts') queueMicrotask(updateAIScope);
+  if (ui.mainMode === 'facts') queueMicrotask(updateNotes);
   if (!confirmDiscardFactDraft()) return;
   ui.factCategory = category;
   ui.selected.facts.clear();
@@ -118,7 +118,101 @@ async function removeFactCategory(category) {
 
 function factMatching(category, key, fact) {
   const search = $('facts-search').value.toLowerCase().trim();
-  return `${category} ${key} ${fact.value} ${fact.description || ''}`.toLowerCase().includes(search) && matchesUsage('facts', `${category}.${key}`);
+  return `${category} ${key} ${factTexts(fact).join(' ')} ${fact.description || ''}`.toLowerCase().includes(search) && matchesUsage('facts', `${category}.${key}`);
+}
+
+const FACT_LANGUAGES = ['pt-BR', 'en'];
+const FACT_LANGUAGE_LABELS = {'pt-BR': 'PT', en: 'EN'};
+
+function factTexts(fact) {
+  return fact.values ? FACT_LANGUAGES.map((language) => String(fact.values[language] ?? '')) : [String(fact.value ?? '')];
+}
+
+function factSortText(fact, field) {
+  if (field === 'pt-BR' || field === 'en') return fact.values ? String(fact.values[field] ?? '') : String(fact.value ?? '');
+  return field === 'updated' ? dateSortKey(fact.updated) : String(fact[field] ?? '');
+}
+
+function markFactDraft() {
+  ui.factDraft = true;
+  $('facts-apply-batch').disabled = false;
+  $('facts-apply-batch').hidden = false;
+  updateSaveIndicator();
+}
+
+function renderFactValueCells(tr, texts) {
+  for (const cell of tr.querySelectorAll('.fact-value-cell')) cell.remove();
+  const anchor = tr.querySelector('.fact-updated-cell');
+  const split = texts.length === FACT_LANGUAGES.length;
+  const fields = split ? FACT_LANGUAGES : ['value'];
+  fields.forEach((name, index) => {
+    const cell = document.createElement('td');
+    cell.className = 'fact-value-cell';
+    if (!split) { cell.colSpan = 2; cell.classList.add('fact-shared-value'); }
+    const input = document.createElement('input');
+    input.className = 'fact-cell';
+    input.type = 'text';
+    input.dataset.field = name;
+    input.setAttribute('aria-label', split ? `Value (${FACT_LANGUAGE_LABELS[name]})` : 'Value (both languages)');
+    input.value = texts[index];
+    input.oninput = markFactDraft;
+    cell.append(input);
+    tr.insertBefore(cell, anchor);
+  });
+  const toggle = tr.querySelector('.fact-languages');
+  toggle.classList.toggle('active', split);
+  toggle.title = split ? 'Use one value for both languages' : 'Use a different value per language';
+  toggle.setAttribute('aria-label', toggle.title);
+  toggle.setAttribute('aria-pressed', String(split));
+}
+
+function renderFactUpdatedCell(tr, updated) {
+  const cell = tr.querySelector('.fact-updated-cell');
+  const permanent = tr.dataset.permanent === '1';
+  cell.replaceChildren();
+  const input = document.createElement('input');
+  input.className = 'fact-cell';
+  input.type = 'text';
+  input.pattern = DATE_PATTERN;
+  input.title = `A year, a semester, a month or a day: ${DATE_HINT}`;
+  input.dataset.field = 'updated';
+  input.setAttribute('aria-label', 'Last verified');
+  input.value = updated;
+  input.oninput = markFactDraft;
+  input.hidden = permanent;
+  cell.append(input);
+  if (permanent) {
+    const tag = document.createElement('span');
+    tag.className = 'fact-permanent-tag';
+    tag.textContent = 'Permanent';
+    tag.title = updated ? `Not expected to change · last verified ${updated}` : 'Not expected to change';
+    cell.append(tag);
+  }
+  const toggle = tr.querySelector('.fact-permanence');
+  toggle.classList.toggle('active', permanent);
+  toggle.title = permanent ? 'Mark as expected to change' : 'Mark as permanent';
+  toggle.setAttribute('aria-label', toggle.title);
+  toggle.setAttribute('aria-pressed', String(permanent));
+}
+
+function toggleFactLanguages(tr) {
+  const inputs = [...tr.querySelectorAll('.fact-value-cell .fact-cell')];
+  if (inputs.length === 1) {
+    renderFactValueCells(tr, FACT_LANGUAGES.map(() => inputs[0].value));
+    markFactDraft();
+    return;
+  }
+  const [first, second] = inputs.map((input) => input.value);
+  if (first === second) {
+    renderFactValueCells(tr, [first]);
+    markFactDraft();
+    return;
+  }
+  const options = FACT_LANGUAGES.map((language, index) => `<option value="${index}">${FACT_LANGUAGE_LABELS[language]}: ${escapeHTML(inputs[index].value)}</option>`).join('');
+  openModal('Use one value', `<p class="modal-caption">The languages have different values. Choose the value both languages will use.</p><div><label for="fact-kept-value">Keep</label><select id="fact-kept-value" name="kept">${options}</select></div>`, 'Use value', async (form) => {
+    renderFactValueCells(tr, [inputs[Number(form.get('kept'))].value]);
+    markFactDraft();
+  });
 }
 
 function renderFacts() {
@@ -170,7 +264,9 @@ function renderFacts() {
   let entries = Object.entries(categories[current]).filter(([key, fact]) => factMatching(current, key, fact));
   const sort = ui.factSort || {field:'key', descending:false};
   entries.sort((a,b) => {
-    const value = ([key, fact]) => sort.field === 'key' ? key : String(fact[sort.field] ?? '');
+    const permanence = Number(Boolean(a[1].permanent)) - Number(Boolean(b[1].permanent));
+    if (permanence) return permanence;
+    const value = ([key, fact]) => sort.field === 'key' ? key : factSortText(fact, sort.field);
     return value(a).localeCompare(value(b), undefined, {numeric: true, sensitivity: 'base'}) * (sort.descending ? -1 : 1);
   });
   for (const button of document.querySelectorAll('#facts-table [data-sort]')) {
@@ -187,22 +283,25 @@ function renderFacts() {
     const tr = document.createElement('tr');
     const id = `${current}.${key}`;
     const checked = ui.selected.facts.has(id);
-    tr.innerHTML = `<td><input class="fact-select" type="checkbox" aria-label="Select fact" ${checked ? 'checked' : ''}></td><td><input class="fact-cell fact-key" data-field="key" type="text" aria-label="Fact key"></td><td><input class="fact-cell" data-field="value" type="text"></td><td><input class="fact-cell" data-field="updated" type="date"></td><td><input class="fact-cell" data-field="description" type="text"></td><td><button class="icon-button fact-copy" title="Copy reference" aria-label="Copy reference"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 .3l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7-.3l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></button></td>`;
+    tr.innerHTML = `<td><input class="fact-select" type="checkbox" aria-label="Select fact" ${checked ? 'checked' : ''}></td><td><input class="fact-cell fact-key" data-field="key" type="text" aria-label="Fact key"></td><td class="fact-updated-cell"></td><td><input class="fact-cell" data-field="description" type="text" aria-label="Description"></td><td class="fact-actions"><button type="button" class="icon-button fact-languages"><svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M12 5v14"/></svg></button><button type="button" class="icon-button fact-permanence"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></button><button type="button" class="icon-button fact-copy" title="Copy reference" aria-label="Copy reference"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 .3l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7-.3l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></button></td>`;
     tr.dataset.key = key;
+    tr.dataset.permanent = fact.permanent ? '1' : '0';
+    tr.classList.toggle('fact-permanent', Boolean(fact.permanent));
     tr.querySelector('[data-field=key]').value = key;
-    tr.querySelector('[data-field=value]').value = fact.value ?? '';
-    tr.querySelector('[data-field=updated]').value = fact.updated || '';
     tr.querySelector('[data-field=description]').value = fact.description || '';
+    renderFactValueCells(tr, factTexts(fact));
+    renderFactUpdatedCell(tr, fact.updated || '');
+    tr.querySelector('.fact-languages').onclick = () => toggleFactLanguages(tr);
+    tr.querySelector('.fact-permanence').onclick = () => {
+      tr.dataset.permanent = tr.dataset.permanent === '1' ? '0' : '1';
+      renderFactUpdatedCell(tr, tr.querySelector('[data-field=updated]').value);
+      markFactDraft();
+    };
     const copyReference = () => navigator.clipboard.writeText(`{{fact:${current}.${key}}}`).then(() => toast('Fact reference copied')).catch((error) => toast(error.message));
     tr.querySelector('.fact-copy').onclick = copyReference;
     tr.querySelector('[data-field=key]').oncontextmenu = (event) => { event.preventDefault(); showExplorerMenu(event, [['Copy reference', copyReference], ['Show usages', () => openUsages('facts', id)], ['Move to table…', () => moveSelectedFactsDialog([id])]]); };
     tr.querySelector('.fact-select').onchange = (event) => { if (event.target.checked) ui.selected.facts.add(id); else ui.selected.facts.delete(id); updateExplorerSelections('facts'); };
-    for (const input of tr.querySelectorAll('.fact-cell')) input.oninput = () => {
-      ui.factDraft = true;
-      $('facts-apply-batch').disabled = false;
-      $('facts-apply-batch').hidden = false;
-      updateSaveIndicator();
-    };
+    for (const input of tr.querySelectorAll('[data-field=key], [data-field=description]')) input.oninput = markFactDraft;
     body.append(tr);
   }
   updateExplorerSelections('facts');
@@ -237,13 +336,18 @@ function renameFactDialog(category, key) {
 async function applyFactTableEdits() {
   if (!ui.factDraft) return;
   const category = ui.factCategory;
-  const changes = [...$('facts-table').querySelectorAll('tbody tr')].map((tr) => ({
-    key: tr.dataset.key,
-    newKey: tr.querySelector('[data-field=key]').value.trim(),
-    value: tr.querySelector('[data-field=value]').value,
-    updated: tr.querySelector('[data-field=updated]').value,
-    description: tr.querySelector('[data-field=description]').value,
-  }));
+  const changes = [...$('facts-table').querySelectorAll('tbody tr')].map((tr) => {
+    const shared = tr.querySelector('[data-field=value]');
+    const content = shared ? {value: shared.value} : {values: Object.fromEntries(FACT_LANGUAGES.map((language) => [language, tr.querySelector(`[data-field="${language}"]`).value]))};
+    return {
+      key: tr.dataset.key,
+      newKey: tr.querySelector('[data-field=key]').value.trim(),
+      ...content,
+      permanent: tr.dataset.permanent === '1',
+      updated: tr.querySelector('[data-field=updated]').value,
+      description: tr.querySelector('[data-field=description]').value,
+    };
+  });
   if (!changes.length) return;
   await api('/api/facts/batch', 'POST', {category, changes});
   ui.factDraft = false;
@@ -277,7 +381,7 @@ function knownAssetFolders() {
 }
 
 function displayAssetFolder(folder) {
-  if (ui.mainMode === 'assets') queueMicrotask(updateAIScope);
+  if (ui.mainMode === 'assets') queueMicrotask(updateNotes);
   if (!confirmDiscardFactDraft()) return;
   ui.assetFolder = folder;
   $('assets-back').disabled = !folder;
@@ -413,6 +517,11 @@ function showExplorerMenu(event, entries) {
   menu.id = 'explorer-context';
   menu.className = 'explorer-context';
   for (const [name, action] of entries) {
+    if (!action) {
+      const label = document.createElement('div'); label.className = 'explorer-context-label'; label.textContent = name;
+      menu.append(label);
+      continue;
+    }
     const button = document.createElement('button'); button.textContent = name;
     button.onclick = () => { menu.remove(); action(); };
     menu.append(button);
@@ -474,7 +583,7 @@ async function dropAssetsOnFolder(event, folder) {
   } catch (error) { toast(error.message); }
 }
 
-async function uploadDroppedImages(files, category, description = '', added = dateLocal()) {
+async function uploadDroppedImages(files, category, description = '', updated = dateLocal()) {
   const supported = files.filter((file) => /^image\/(png|jpeg|webp|gif|svg\+xml)$/.test(file.type));
   if (supported.length !== files.length) throw new Error('Unsupported image format');
   if (supported.some((file) => file.size > 12 * 1024 * 1024)) throw new Error('Images must be under 12 MB each');
@@ -490,7 +599,7 @@ async function uploadDroppedImages(files, category, description = '', added = da
     const bytes = new Uint8Array(await file.arrayBuffer());
     let binary = '';
     for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-    await api('/api/assets', 'POST', {alias, filename:file.name, content:btoa(binary), description, category, added});
+    await api('/api/assets', 'POST', {alias, filename:file.name, content:btoa(binary), description, category, updated});
   }
   } finally {
     await loadState(true);
@@ -551,7 +660,7 @@ function makeAssetTile(alias, asset) {
   image.alt = asset.description || alias;
   image.loading = 'lazy';
   const name = document.createElement('span'); name.className = 'tile-name'; name.textContent = assetBaseName(alias);
-  const date = document.createElement('span'); date.className = 'tile-meta'; date.textContent = asset.added || 'Date unknown';
+  const date = document.createElement('span'); date.className = 'tile-meta'; date.textContent = asset.updated || 'Date unknown';
   tile.append(check, image, name, date);
   image.onclick = (event) => { event.stopPropagation(); openAssetImage(alias); };
   tile.onclick = (event) => {
@@ -802,4 +911,132 @@ function openAssetImage(alias) {
   viewport.onpointerdown = (event) => { start = {x:event.clientX - x, y:event.clientY - y}; viewport.setPointerCapture(event.pointerId); };
   viewport.onpointermove = (event) => { if (start) { x = event.clientX - start.x; y = event.clientY - start.y; paint(); } };
   viewport.onpointerup = () => { start = null; };
+}
+
+
+function previewAssetReferences(source) {
+  const marker = new RegExp(`\\{\\{(${[...FACT_LANGUAGES, '/'].join('|')})\\}\\}`, 'g');
+  const groups = [];
+  let start = -1;
+  for (const match of source.matchAll(marker)) {
+    if (match[1] === '/') {
+      if (start >= 0) groups.push([start, match.index + match[0].length]);
+      start = -1;
+    } else if (start < 0) start = match.index;
+  }
+  return [...source.matchAll(/\{\{asset:([^{}\r\n]+)\}\}/g)].map((match) => ({alias: match[1], grouped: groups.some(([from, to]) => from <= match.index && match.index < to)}));
+}
+
+function showPreviewAssetMenu(message) {
+  const references = previewAssetReferences(ui.state?.source || '');
+  const frame = $('slide-iframe').getBoundingClientRect();
+  const entries = [];
+  for (const index of message.references) {
+    const reference = references[index];
+    if (!reference) continue;
+    entries.push([reference.alias, null]);
+    if (reference.grouped) entries.push(['Language-specific image: change it in the source', null]);
+    else {
+      entries.push(['Replace with existing asset…', () => chooseReplacementAsset(index, reference.alias)]);
+      entries.push(['Replace with new image…', () => uploadReplacementAsset(index, reference.alias)]);
+    }
+    if (ui.state.assets.assets?.[reference.alias]) entries.push(['Update asset file…', () => updateAssetFileFromPreview(reference.alias)]);
+  }
+  if (entries.length) showExplorerMenu({clientX: frame.left + message.x, clientY: frame.top + message.y}, entries);
+}
+
+async function fileBase64(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(binary);
+}
+
+async function replaceAssetReference(payload) {
+  const result = await api('/api/assets/replace-reference', 'POST', {presentation: ui.presentation, ...payload});
+  await loadState(true);
+  toast(`Image replaced with ${result.alias}`);
+}
+
+function chooseReplacementAsset(index, current) {
+  if (!confirmDiscardSource()) return;
+  const assets = ui.state.assets.assets || {};
+  const folders = knownAssetFolders();
+  let folder = folders.includes(assetFolderName(current)) ? assetFolderName(current) : '';
+  let chosen = '';
+  const markup = '<input id="picker-search" type="search" placeholder="Filter images" aria-label="Filter images"><div class="file-breadcrumbs" id="picker-breadcrumb"></div><div class="file-grid asset-file-grid asset-picker" id="picker-grid"></div>';
+  openModal('Choose an image', markup, 'Replace', async () => {
+    if (!chosen) throw new Error('Choose an image');
+    await replaceAssetReference({index, expected: current, alias: chosen});
+  });
+  const paint = () => {
+    const search = $('picker-search').value.trim().toLowerCase();
+    const crumb = $('picker-breadcrumb');
+    crumb.replaceChildren();
+    const parts = folder ? folder.split('/') : [];
+    ['Assets', ...parts].forEach((name, depth) => {
+      const button = document.createElement('button');
+      button.type = 'button'; button.className = 'text-button'; button.textContent = name;
+      button.onclick = () => { folder = parts.slice(0, depth).join('/'); $('picker-search').value = ''; paint(); };
+      if (depth) crumb.append('/');
+      crumb.append(button);
+    });
+    crumb.hidden = Boolean(search);
+    const grid = $('picker-grid');
+    grid.replaceChildren();
+    if (!search) {
+      for (const child of folders.filter((path) => assetFolderName(path) === folder && path !== folder)) {
+        const tile = document.createElement('button');
+        tile.type = 'button'; tile.className = 'folder-tile';
+        tile.innerHTML = '<span class="folder-icon">▰</span><span class="tile-name"></span>';
+        tile.querySelector('.tile-name').textContent = child.slice(child.lastIndexOf('/') + 1);
+        tile.onclick = () => { folder = child; paint(); };
+        grid.append(tile);
+      }
+    }
+    const shown = Object.entries(assets).filter(([alias, asset]) => search ? `${alias} ${asset.description || ''}`.toLowerCase().includes(search) : assetFolderName(alias) === folder).sort(([a], [b]) => a.localeCompare(b));
+    for (const [alias, asset] of shown) {
+      const tile = document.createElement('button');
+      tile.type = 'button'; tile.className = 'asset-file-tile'; tile.title = asset.description || alias;
+      tile.classList.toggle('selected', alias === chosen);
+      tile.classList.toggle('current', alias === current);
+      const image = document.createElement('img');
+      image.src = `/api/asset-image?alias=${encodeURIComponent(alias)}&v=${encodeURIComponent(asset.file)}`;
+      image.alt = ''; image.loading = 'lazy';
+      const name = document.createElement('span'); name.className = 'tile-name'; name.textContent = search ? alias : assetBaseName(alias);
+      tile.append(image, name);
+      tile.onclick = () => { chosen = alias; paint(); };
+      tile.ondblclick = () => { chosen = alias; $('modal-form').requestSubmit(); };
+      grid.append(tile);
+    }
+    if (!grid.children.length) grid.innerHTML = '<div class="library-empty">No images</div>';
+  };
+  $('picker-search').oninput = paint;
+  paint();
+}
+
+function uploadReplacementAsset(index, current) {
+  if (!confirmDiscardSource()) return;
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/png,image/jpeg,image/webp,image/gif,image/svg+xml';
+  input.onchange = async () => {
+    const file = input.files[0];
+    if (!file) return;
+    try {
+      if (file.size > 12 * 1024 * 1024) throw new Error('Image must be under 12 MB');
+      await replaceAssetReference({index, expected: current, filename: file.name, content: await fileBase64(file)});
+    } catch (error) { toast(error.message); }
+  };
+  input.click();
+}
+
+async function updateAssetFileFromPreview(alias) {
+  try {
+    const rows = await api(`/api/usages?kind=assets&id=${encodeURIComponent(alias)}`);
+    const places = [...new Map(rows.map((row) => [`${row.presentation} ${row.slide}`, `${row.name} · ${row.slide}`])).values()];
+    const references = previewAssetReferences(ui.state.source || '').filter((reference) => reference.alias === alias).length;
+    if ((places.length > 1 || references > 1) && !window.confirm(`${alias} is used in more than one place, and updating its file changes all of them:\n\n${places.slice(0, 12).join('\n')}${places.length > 12 ? `\n… and ${places.length - 12} more` : ''}\n\nTo change only this image, cancel and choose "Replace with new image…".`)) return;
+    openAssetEditor(alias, true);
+  } catch (error) { toast(error.message); }
 }

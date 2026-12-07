@@ -35,6 +35,8 @@
   --source-current: #dce5ef;
   --diff-added: #d4eee0;
   --diff-removed: #f7d9dc;
+  --tag-permanent-background: #ebe7fb;
+  --tag-permanent-foreground: #4b3a9e;
 }
 
 :root[data-theme="dark"] {
@@ -74,4 +76,6 @@
   --source-current: #35465b;
   --diff-added: #274a39;
   --diff-removed: #5c343c;
+  --tag-permanent-background: #3a3360;
+  --tag-permanent-foreground: #d3cbff;
 }

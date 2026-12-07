@@ -26,6 +26,7 @@ function navigationFixture(hidden = ['s002', 's004']) {
     layoutSlidePreview: () => {},
     rememberChoices: () => {},
     updateSlideUI: () => {},
+    updateNotes: () => {},
   };
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'static', 'navigation.js'), 'utf8'), context);
@@ -65,19 +66,23 @@ test('including hidden slides allows direct navigation', () => {
   assert.equal(ui.slide, 's002');
 });
 
-test('previous and next toolbar navigation use visible slides only', () => {
-  const {context, ui, sent} = navigationFixture();
-  context.chooseSlide('s003');
-  context.goSlide(-1);
-  assert.equal(ui.slide,'s001');
-  context.goSlide(1);
-  assert.equal(ui.slide,'s003');
-  assert.ok(sent.some((message) => message.type === 'studio-goto' && message.id === 's001'));
-});
-
 test('unrelated iframe messages do not change selection', () => {
   const {context, ui} = navigationFixture();
   context.handlePreviewMessage({source: {}, data:{type:'studio-slide',id:'s003',url:'/slides.html'}});
   context.handlePreviewMessage({source: context.$('slide-iframe').contentWindow, data:{type:'studio-slide',id:'s003',url:'/wrong.html'}});
   assert.equal(ui.slide,'s001');
+});
+
+test('the preview receives the slides its own navigation must skip', () => {
+  const {context, ui, sent} = navigationFixture();
+  ui.previewReady = true;
+  context.syncPreviewNavigation();
+  assert.equal(JSON.stringify(sent.at(-1)), JSON.stringify({type: 'studio-skip', ids: ['s002', 's004']}));
+  ui.showHiddenInNavigation = true;
+  context.syncPreviewNavigation();
+  assert.equal(JSON.stringify(sent.at(-1)), JSON.stringify({type: 'studio-skip', ids: []}));
+  ui.previewReady = false;
+  const count = sent.length;
+  context.syncPreviewNavigation();
+  assert.equal(sent.length, count);
 });

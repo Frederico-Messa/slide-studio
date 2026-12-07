@@ -7,6 +7,12 @@ function navigableSlides() {
   return slides.filter((id) => !hidden.has(id));
 }
 
+function syncPreviewNavigation() {
+  if (!ui.previewUrl || !ui.previewReady) return;
+  const skipped = ui.showHiddenInNavigation ? [] : (currentVariant()?.hidden_slides || []);
+  $('slide-iframe').contentWindow?.postMessage({type: 'studio-skip', ids: [...skipped]}, '*');
+}
+
 function resolveNavigableSlide(allSlides, navigable, requested, previous) {
   if (navigable.includes(requested)) return requested;
   const position = allSlides.indexOf(requested);
@@ -30,58 +36,50 @@ function updateSlideUI() {
   const slides = navigableSlides();
   const index = slides.indexOf(ui.slide);
   $('slide-counter').textContent = `${index >= 0 ? index + 1 : 0} / ${slides.length}`;
-  $('previous-slide').disabled = !hasPresentation() || index <= 0;
-  $('next-slide').disabled = !hasPresentation() || index < 0 || index >= slides.length - 1;
-  $('slide-resources').disabled = !hasPresentation() || !ui.slide;
-  const navigationButton = $('toggle-hidden-navigation');
-  navigationButton.disabled = !hasPresentation();
-  navigationButton.classList.toggle('is-hidden', !ui.showHiddenInNavigation);
-  $('hidden-navigation-count').textContent = String(currentVariant()?.hidden_slides?.length || 0);
-  navigationButton.setAttribute('aria-pressed', String(!ui.showHiddenInNavigation));
-  navigationButton.title = ui.showHiddenInNavigation ? 'Hide hidden slides from navigation' : 'Show hidden slides in navigation';
-  navigationButton.setAttribute('aria-label', navigationButton.title);
+  const hiddenCount = currentVariant()?.hidden_slides?.length || 0;
+  $('show-hidden-slides').checked = ui.showHiddenInNavigation;
+  $('show-hidden-slides').disabled = !hasPresentation();
+  $('show-hidden-slides-control').title = `${hiddenCount} hidden ${hiddenCount === 1 ? 'slide' : 'slides'} in this variant`;
+  syncPreviewNavigation();
   $('current-slide-name').textContent = ui.slide ? `#${ui.slide}` : 'No slide';
-  if (ui.mainMode === 'slides' || ui.mainMode === 'source') $('scope-slide-name').textContent = ui.slide ? `#${ui.slide}` : 'No slide selected';
+  updateNotes();
   const isHidden = Boolean(ui.slide && currentVariant()?.hidden_slides?.includes(ui.slide));
+  $('toggle-slide-visibility').hidden = !hasPresentation() || !ui.slide || ui.mainMode !== 'slides';
   $('toggle-slide-visibility').disabled = !hasPresentation() || !ui.slide;
-  $('slide-description-button').disabled = !hasPresentation() || !ui.slide;
+  $('slide-settings-button').disabled = !hasPresentation() || !ui.slide;
   $('toggle-slide-visibility').classList.toggle('is-hidden', isHidden);
   $('toggle-slide-visibility').title = isHidden ? 'Show slide in this variant' : 'Hide slide in this variant';
   $('toggle-slide-visibility').setAttribute('aria-label', $('toggle-slide-visibility').title);
   $('hidden-slide-overlay').hidden = !isHidden || ui.mainMode !== 'slides' || !ui.previewReady || $('slide-iframe').hidden;
 }
 
-function goSlide(offset) {
-  const slides = navigableSlides();
-  const next = slides[slides.indexOf(ui.slide) + offset];
-  if (!next) return;
-  chooseSlide(next, true);
-  if (ui.previewUrl && ui.mainMode === 'slides') {
-    $('slide-iframe').contentWindow?.postMessage({type: 'studio-goto', id: next}, '*');
-    $('slide-iframe').contentWindow?.postMessage({type: 'studio-layout'}, '*');
-  }
-}
-
 function toggleHiddenNavigation() {
-  ui.showHiddenInNavigation = !ui.showHiddenInNavigation;
+  ui.showHiddenInNavigation = $('show-hidden-slides').checked;
   api('/api/session', 'POST', {showHiddenInNavigation:String(ui.showHiddenInNavigation)}).catch((error) => toast(error.message));
   const previous = ui.slide;
   chooseSlide(previous, true);
   if (previous !== ui.slide && ui.mainMode === 'slides') $('slide-iframe').contentWindow?.postMessage({type:'studio-goto', id:ui.slide}, '*');
 }
 
-async function openSlideResources() {
+async function openSlideSettings() {
   if (!ui.presentation || !ui.slide) return;
+  const presentation = ui.presentation;
+  const slide = ui.slide;
   try {
-    const resources = await api(`/api/slides/resources?presentation=${encodeURIComponent(ui.presentation)}&slide=${encodeURIComponent(ui.slide)}`);
+    const resources = await api(`/api/slides/resources?presentation=${encodeURIComponent(presentation)}&slide=${encodeURIComponent(slide)}`);
     const rows = (kind) => resources[kind].map((entry) => {
       const languages = entry.languages.join(', ');
       const data = entry.metadata;
-      const detail = data ? (kind === 'facts' ? String(data.value || '') : String(data.description || '')) : 'Unresolved reference';
+      const detail = data ? (kind === 'facts' ? (data.values ? `PT: ${data.values['pt-BR'] ?? ''} · EN: ${data.values.en ?? ''}` : String(data.value || '')) : String(data.description || '')) : 'Unresolved reference';
       return `<div class="slide-resource-row"><button type="button" class="text-button slide-resource-link" data-kind="${kind}" data-id="${escapeHTML(entry.id)}">${escapeHTML(entry.id)}</button><span class="muted">${escapeHTML(languages)}</span><div class="slide-resource-detail">${escapeHTML(detail)}</div></div>`;
     }).join('');
-    const markup = `<div class="slide-resource-list"><strong>Facts (${resources.facts.length})</strong>${rows('facts') || '<p class="muted">No fact references</p>'}<strong>Assets (${resources.assets.length})</strong>${rows('assets') || '<p class="muted">No asset references</p>'}</div>`;
-    openModal(`References · ${ui.slide}`, markup, 'Close', async () => {});
+    const markup = `<p class="modal-caption">#${escapeHTML(slide)}</p>` +
+      field('Description', 'description', ui.state.slideDescriptions?.[slide] || '', 'text', 'maxlength="2000"') +
+      `<div class="slide-resource-list"><strong>Facts (${resources.facts.length})</strong>${rows('facts') || '<p class="muted">No fact references</p>'}<strong>Assets (${resources.assets.length})</strong>${rows('assets') || '<p class="muted">No asset references</p>'}</div>`;
+    openModal('Slide settings', markup, 'Save', async (form) => {
+      await api('/api/slides/description', 'POST', {presentation, slide, description:form.get('description')});
+      await loadState();
+    });
     for (const button of document.querySelectorAll('.slide-resource-link')) button.onclick = async () => {
       const id = button.dataset.id;
       $('modal').close();
@@ -118,6 +116,10 @@ function handlePreviewMessage(event) {
     $('loading-preview').hidden = true;
     layoutSlidePreview();
     updateSlideUI();
+    return;
+  }
+  if (event.data.type === 'studio-asset-menu' && Array.isArray(event.data.references)) {
+    showPreviewAssetMenu(event.data);
     return;
   }
   if (event.data.type !== 'studio-slide') return;

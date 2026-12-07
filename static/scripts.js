@@ -1,6 +1,7 @@
 'use strict';
 
 const scriptState = {id: '', script: null, draft: false, job: '', timer: null};
+const scriptsRunnable = false;
 
 function confirmDiscardScript() {
   if (!scriptState.draft) return true;
@@ -23,12 +24,12 @@ async function selectScript(id, force = false) {
   $('script-editor').disabled = !id || ui.busy || Boolean(scriptState.job);
   $('script-metadata').disabled = !id || ui.busy;
   $('script-remove').disabled = !id || ui.busy;
-  $('script-run').disabled = !id || ui.busy || Boolean(scriptState.job);
+  $('script-run').disabled = !scriptsRunnable || !id || ui.busy || Boolean(scriptState.job);
   scriptState.draft = false;
   updateSaveIndicator();
   $('script-apply').disabled = true;
   $('script-revert').disabled = true;
-  updateAIScope();
+  updateNotes();
 }
 
 async function renderScripts() {
@@ -125,7 +126,7 @@ async function watchScriptJob() {
       if (result.status !== 'running') {
         scriptState.job = '';
         $('script-stop').hidden = true;
-        $('script-run').disabled = !scriptState.id;
+        $('script-run').disabled = !scriptsRunnable || !scriptState.id;
         $('script-editor').disabled = !scriptState.id;
         await loadState(true);
         return;
@@ -133,7 +134,7 @@ async function watchScriptJob() {
     } catch (error) {
       $('script-status').textContent = error.message;
       scriptState.job = '';
-      $('script-run').disabled = !scriptState.id;
+      $('script-run').disabled = !scriptsRunnable || !scriptState.id;
       $('script-editor').disabled = !scriptState.id;
       $('script-stop').hidden = true;
       return;

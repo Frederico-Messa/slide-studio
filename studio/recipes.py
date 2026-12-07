@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from .notes import move_notes
 from .project import Project, SLUG, save_json
 
 MAX_INSTRUCTIONS = 2_000_000
@@ -73,6 +74,7 @@ def update_recipe(project: Project, identifier: str, metadata: dict[str, Any], i
                 if not former.is_dir() or destination.exists():
                     raise ValueError('Recipe not found or destination already exists')
                 former.rename(destination)
+                move_notes(project.current, 'recipe', previous, identifier)
             elif previous and not destination.is_dir():
                 raise ValueError('Recipe not found')
             elif not previous and destination.exists():

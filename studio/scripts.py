@@ -11,7 +11,9 @@ from pathlib import Path
 from threading import Event, RLock, Thread
 from typing import Any
 
-from .project import Project, SLUG, copy_content, replace_content, save_json, tree_digest
+from .notes import move_notes
+from .project import Project, SLUG, save_json
+from .store import ASSET_FOLDER, copy_contents, referenced_files, replace_contents
 
 MAX_SOURCE = 2_000_000
 
@@ -94,6 +96,7 @@ def update_script(project: Project, identifier: str, metadata: dict[str, Any], s
                 if not old.is_dir() or destination.exists():
                     raise ValueError("Script not found or destination already exists")
                 old.rename(destination)
+                move_notes(project.current, "script", previous, identifier)
             elif not previous and destination.exists():
                 raise ValueError("Script already exists")
             elif previous and not destination.is_dir():
@@ -140,6 +143,24 @@ def validate_parameters(metadata: dict[str, Any], values: dict[str, Any]) -> dic
     return result
 
 
+def prepare_script_folder(project: Project, folder: Path) -> None:
+    copy_contents(project.current, folder)
+    assets = folder / ASSET_FOLDER
+    assets.mkdir()
+    for name in referenced_files(project.current):
+        stored = project.asset_path(f"{ASSET_FOLDER}/{name}")
+        if stored is not None:
+            (assets / name).symlink_to(stored)
+
+
+def apply_script_folder(project: Project, folder: Path) -> None:
+    for name in sorted(referenced_files(folder)):
+        path = folder / ASSET_FOLDER / name
+        if project.asset_path(f"{ASSET_FOLDER}/{name}") is None and path.is_file() and not path.is_symlink():
+            project.store.add(path.read_bytes(), "", name)
+    replace_contents(folder, project.current)
+
+
 class ScriptJobs:
     def __init__(self, project: Project):
         self.project = project
@@ -154,7 +175,7 @@ class ScriptJobs:
                 raise ValueError("A script is already running")
             script = get_script(self.project, identifier)
             values = validate_parameters(script, parameters)
-            baseline = tree_digest(self.project.current)
+            baseline = self.project.digest
             job_id = uuid4().hex
             job: dict[str, Any] = {"id": job_id, "status": "running", "output": "", "error": "", "changed": [], "cancel": Event()}
             self.jobs[job_id] = job
@@ -167,9 +188,9 @@ class ScriptJobs:
             try:
                 sandbox = temporary / "workspace"
                 with self.project.lock:
-                    if tree_digest(self.project.current) != baseline:
+                    if self.project.digest != baseline:
                         raise ValueError("Workspace changed before script execution")
-                    copy_content(self.project.current, sandbox)
+                    prepare_script_folder(self.project, sandbox)
                 log_path = temporary / "output.log"
                 environment = {**os.environ, "SLIDE_STUDIO_WORKSPACE": str(sandbox), "SLIDE_STUDIO_PARAMETERS": json.dumps(values, ensure_ascii=False), "PYTHONDONTWRITEBYTECODE": "1"}
                 environment.pop("OPENROUTER_API_KEY", None)
@@ -200,11 +221,11 @@ class ScriptJobs:
                 if process.returncode != 0:
                     raise ValueError(f"Script exited with code {process.returncode}")
                 with self.project.lock:
-                    if tree_digest(self.project.current) != baseline:
+                    if self.project.digest != baseline:
                         raise ValueError("Workspace changed while the script was running; no changes applied")
                     before = Project.compare_files(self.project.current, sandbox)
                     if before:
-                        self.project._mutate(lambda: replace_content(sandbox, self.project.current))
+                        self.project._mutate(lambda: apply_script_folder(self.project, sandbox))
                     with self.lock:
                         job["changed"] = [item["path"] for item in before]
                 with self.lock:

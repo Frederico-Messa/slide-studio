@@ -36,7 +36,7 @@ async function selectRecipe(id, force = false) {
   recipeState.draft = false;
   updateRecipeActions();
   updateSaveIndicator();
-  updateAIScope();
+  updateNotes();
 }
 
 async function renderRecipes() {
@@ -90,73 +90,28 @@ async function removeCurrentRecipe() {
 }
 
 function openRunRecipe() {
-  if (!recipeState.recipe || recipeState.draft || ui.busy) return;
+  if (!recipeState.recipe || recipeState.draft || ui.busy || chatState.active) return;
   const recipe = recipeState.recipe;
   if (!ui.settings?.hasKey) { toast('Configure an OpenRouter API key'); return; }
-  const models = modelState.catalog.slice();
-  const preferredModel = selectedModel('edit');
-  if (preferredModel && !models.some((model) => model.id === preferredModel)) models.unshift({id:preferredModel,name:preferredModel});
-  const options = models.map((model) => `<option value="${escapeHTML(model.id)}">${escapeHTML(model.name)}</option>`).join('');
-  const markup = `<p class="modal-caption">This recipe can modify any presentation and its slides, as well as all facts, assets, scripts, recipes, and other application resources. Changes can be reviewed before saving.</p>` +
-    `<div><label for="recipe-run-model">Model</label><select id="recipe-run-model" name="model" required><option value="">Choose model…</option>${options}</select></div>` +
-    '<div><label for="recipe-run-effort">Reasoning effort</label><select id="recipe-run-effort" name="effort"></select></div>';
-  openModal(`Run recipe: ${recipe.name}`, markup, 'Run', async (form) => {
-    const model = String(form.get('model'));
-    const effort = String(form.get('effort'));
-    if (!model) throw new Error('Choose an OpenRouter model');
+  const model = selectedModel('chat');
+  if (!model) { toast('Choose a model in AI Chat first'); return; }
+  const markup = `<p class="modal-caption">The recipe runs as a new AI Chat conversation with editing allowed. It can change any presentation and its slides, as well as all facts, assets, scripts and recipes. The changes form one step that Undo reverts, and nothing is written to the workspace until Save.</p>` +
+    `<p class="modal-caption">Model: <strong>${escapeHTML(modelState.catalog.find((entry) => entry.id === model)?.name || model)}</strong> · Reasoning effort: <strong>${escapeHTML(selectedEffort('chat'))}</strong></p>`;
+  openModal(`Run recipe: ${recipe.name}`, markup, 'Run', async () => {
     if (!confirmDiscardSource() || !confirmDiscardFactDraft() || !confirmDiscardScript()) return false;
-    const selection = {presentation:ui.presentation, variant:ui.variant, language:ui.language, slide:ui.slide};
-    const started = await api('/api/recipes/run', 'POST', {id:recipe.id, model, effort, selection});
-    recipeState.job = started.job;
-    ui.aiJob = started.job;
-    ui.busy = true;
-    $('recipe-status').textContent = 'Running';
-    updateActionState();
-    updateRecipeActions();
-    watchRecipeJob(started.job);
+    runRecipe(recipe);
   });
-  $('recipe-run-model').value = preferredModel;
-  const updateEfforts = () => {
-    const id = $('recipe-run-model').value;
-    const info = modelState.catalog.find((entry) => entry.id === id);
-    const supported = Array.isArray(info?.reasoningEfforts) ? reasoningChoices.filter((value) => info.reasoningEfforts.includes(value)) : reasoningChoices;
-    const effortSelect = $('recipe-run-effort');
-    const requested = effortSelect.value || selectedEffort('edit');
-    effortSelect.replaceChildren(new Option('Default', 'default'));
-    for (const value of supported) effortSelect.add(new Option(value === 'xhigh' ? 'Extra high' : value[0].toUpperCase() + value.slice(1), value));
-    effortSelect.value = ['default', ...supported].includes(requested) ? requested : 'default';
-  };
-  $('recipe-run-model').onchange = updateEfforts;
-  updateEfforts();
 }
 
-async function watchRecipeJob(job) {
-  try {
-    while (recipeState.job === job) {
-      await new Promise((resolve) => setTimeout(resolve, 450));
-      const status = await api(`/api/ai/status?job=${encodeURIComponent(job)}`);
-      if (status.status === 'running' || status.status === 'stopping') {
-        $('recipe-status').textContent = status.status === 'stopping' ? 'Stopping…' : 'Running';
-        continue;
-      }
-      if (status.status === 'complete') {
-        $('recipe-status').textContent = status.result?.note || 'Completed · Changes applied to working state';
-        await loadState(true);
-      } else if (status.status === 'cancelled') $('recipe-status').textContent = 'Cancelled · No changes applied';
-      else $('recipe-status').textContent = `Failed: ${status.error || 'Unknown error'}`;
-      break;
-    }
-  } catch (error) {
-    $('recipe-status').textContent = `Connection error: ${error.message}. Check the working state before retrying.`;
-  } finally {
-    if (recipeState.job === job) {
-      recipeState.job = '';
-      ui.aiJob = '';
-      ui.busy = false;
-      updateActionState();
-      updateRecipeActions();
-    }
-  }
+async function runRecipe(recipe) {
+  recipeState.job = 'running';
+  $('recipe-status').textContent = 'Running in AI Chat…';
+  updateRecipeActions();
+  selectTab('chat');
+  const job = await runChatJob(() => api('/api/recipes/run', 'POST', {id:recipe.id, model:selectedModel('chat'), effort:selectedEffort('chat'), selection:chatSelection()}), true);
+  recipeState.job = '';
+  $('recipe-status').textContent = job.status === 'complete' ? (job.result?.changes?.length ? 'Completed · Changes applied to the working state' : 'Completed · No changes') : job.status === 'cancelled' ? 'Cancelled · No changes applied' : `Failed: ${job.error || 'Unknown error'}`;
+  updateRecipeActions();
 }
 
 function initRecipes() {
@@ -173,8 +128,8 @@ function initRecipes() {
   $('recipe-revert').onclick = () => { $('recipe-editor').value = recipeState.recipe?.instructions || ''; $('recipe-editor').dispatchEvent(new Event('input')); };
   $('recipe-run').onclick = openRunRecipe;
   $('recipe-stop').onclick = async () => {
-    if (recipeState.job) {
-      try { await api('/api/ai/cancel', 'POST', {job:recipeState.job}); }
+    if (chatState.job) {
+      try { await api('/api/ai/cancel', 'POST', {job:chatState.job}); }
       catch (error) { toast(error.message); }
     }
   };

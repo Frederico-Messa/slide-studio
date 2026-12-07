@@ -1,6 +1,9 @@
 __pycache__/
 *.py[cod]
 .venv/
-workspace/
 .DS_Store
-config/
+user-data/
+logs/
+previous-version/
+.cache/
+workspace/

@@ -5,12 +5,12 @@ import os
 from pathlib import Path
 from threading import RLock
 
-ALLOWED = {"presentation", "variant", "slide", "language", "scope", "factCategory", "assetCategory", "theme", "chatId", "editModel", "editEffort", "chatModel", "chatEffort", "showHiddenInNavigation"}
+ALLOWED = {"presentation", "variant", "slide", "language", "factCategory", "assetCategory", "theme", "chatId", "chatModel", "chatEffort", "showHiddenInNavigation"}
 
 
 class Preferences:
     def __init__(self, directory: Path):
-        self.path = directory / "session.json"
+        self.path = directory / "preferences.json"
         self.lock = RLock()
         self.values: dict[str, str] = {}
         if self.path.exists():
@@ -27,13 +27,11 @@ class Preferences:
             raise ValueError("Invalid preferences")
         if "language" in changes and changes["language"] not in ("en", "pt-BR"):
             raise ValueError("Invalid language")
-        if "scope" in changes and changes["scope"] not in ("slide", "presentation", "fact_table", "facts", "asset_folder", "assets", "script", "scripts"):
-            raise ValueError("Invalid scope")
         if "theme" in changes and changes["theme"] not in ("light", "dark"):
             raise ValueError("Invalid appearance")
         if "showHiddenInNavigation" in changes and changes["showHiddenInNavigation"] not in ("true", "false"):
             raise ValueError("Invalid hidden-slide navigation setting")
-        if any(changes.get(key, "default") not in ("default", "none", "minimal", "low", "medium", "high", "xhigh", "max") for key in ("editEffort", "chatEffort")):
+        if changes.get("chatEffort", "default") not in ("default", "none", "minimal", "low", "medium", "high", "xhigh", "max"):
             raise ValueError("Invalid reasoning effort")
         with self.lock:
             self.values.update(changes)

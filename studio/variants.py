@@ -1,20 +1,13 @@
 from __future__ import annotations
 
 import copy
-import re
 from typing import Any
 
 from .project import SLUG
 
 
-def canvas_size(source: str) -> tuple[int, int]:
-    width = re.search(r"(?m)^    width:\s*(\d+)", source)
-    height = re.search(r"(?m)^    height:\s*(\d+)", source)
-    return int(width.group(1)) if width else 1280, int(height.group(1)) if height else 720
-
-
 def default_variants(width: int = 1280, height: int = 720) -> dict[str, Any]:
-    return {"default": "standard", "variants": {"standard": {"name": "Standard", "description": "", "width": width, "height": height, "hidden_slides": []}}}
+    return {"default": "standard", "variants": {"standard": {"name": "Standard", "description": "", "width": width, "height": height, "slide_numbers": False, "hidden_slides": []}}}
 
 
 def normalize_variants(data: dict[str, Any], slide_ids: list[str]) -> dict[str, Any]:
@@ -37,6 +30,10 @@ def normalize_variants(data: dict[str, Any], slide_ids: list[str]) -> dict[str, 
             value = variant.get(dimension)
             if type(value) is not int or not 320 <= value <= 8192:
                 raise ValueError("Variant dimensions must be between 320 and 8192 pixels")
+        slide_numbers = variant.get("slide_numbers", False)
+        if type(slide_numbers) is not bool:
+            raise ValueError("Variant slide numbers must be true or false")
+        result["variants"][key]["slide_numbers"] = slide_numbers
         hidden = variant.get("hidden_slides", [])
         if not isinstance(hidden, list) or any(not isinstance(item, str) for item in hidden):
             raise ValueError("Invalid hidden slide list")

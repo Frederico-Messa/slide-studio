@@ -1,23 +1,20 @@
 from __future__ import annotations
 
-import json
-import tempfile
-import threading
 import time
-from unittest.mock import patch
 import unittest
 import urllib.error
 import urllib.request
-from pathlib import Path
+from unittest.mock import patch
 
-from http_support import StudioHTTPTestCase
+from studio.cancellation import Cancelled
+from support import StudioHTTPTestCase
 
 
 class HttpTests(StudioHTTPTestCase):
     def test_health_branding_and_presentation_duplication(self) -> None:
         import urllib.request
         health = self.request("/api/health")
-        self.assertEqual(health, {"instance": self.server.instance})
+        self.assertEqual(health, {"instance": self.server.instance, "revision": 0})
         with urllib.request.urlopen(self.base + "/") as response:
             page = response.read().decode("utf-8")
         self.assertIn(f'content="{self.server.instance}"', page)
@@ -75,14 +72,14 @@ class HttpTests(StudioHTTPTestCase):
         self.request('/api/facts/categories', 'POST', {'category':'Former'})
         self.request('/api/facts', 'POST', {'category':'People', 'key':'dean', 'value':'Ada'})
         self.request('/api/assets', 'POST', {'alias':'Portraits/dean', 'filename':'dean.png', 'content':'aW1hZ2U=', 'category':'Portraits'})
-        src = self.server.project.sources(pid)[0]
-        self.server.project.update_source(pid, 'pt-BR', src + '\n{{fact:People.dean}} {{asset:Portraits/dean}}')
+        src = self.context.project.source(pid)
+        self.context.project.update_source(pid, src + '\n{{fact:People.dean}} {{asset:Portraits/dean}}')
         import urllib.parse
         resources = self.request('/api/slides/resources?' + urllib.parse.urlencode({'presentation':pid, 'slide':'opening'}))
         self.assertEqual(resources['facts'][0]['metadata']['value'], 'Ada')
         self.assertEqual(resources['assets'][0]['id'], 'Portraits/dean')
         self.request('/api/facts/move', 'POST', {'entries':[{'category':'People','key':'dean'}], 'target':'Former'})
-        self.assertIn('{{fact:Former.dean}}', self.server.project.sources(pid)[0])
+        self.assertIn('{{fact:Former.dean}}', self.context.project.source(pid))
         self.request('/api/assets/duplicate', 'POST', {'alias':'Portraits/dean', 'destination':'Portraits/dean-copy'})
         self.assertIn('Portraits/dean-copy', self.request('/api/state')['assets']['assets'])
         self.request('/api/assets/folders', 'POST', {'folder':'Archive'})
@@ -98,7 +95,23 @@ class HttpTests(StudioHTTPTestCase):
         self.assertFalse(list(self.workspace.iterdir()))
         self.request("/api/save", "POST", {})
         self.assertFalse(self.request("/api/state")["dirty"])
-        self.assertTrue((self.workspace / "presentations" / "overview" / "en.qmd").exists())
+        self.assertEqual([path.name for path in (self.workspace / "presentations" / "overview").glob("*.qmd")], ["source.qmd"])
+
+    def test_page_theme_and_preview_caching(self) -> None:
+        self.request("/api/session", "POST", {"theme": "dark"})
+        with urllib.request.urlopen(self.base + "/") as response:
+            self.assertIn('data-theme="dark"', response.read().decode("utf-8"))
+        token = "a" * 32
+        directory = self.root / "preview"
+        directory.mkdir()
+        (directory / "page.html").write_text("<p>preview</p>", encoding="utf-8")
+        self.server.renderer.locations[token] = directory
+        self.server.renderer.served[token] = (self.context.project.store, frozenset())
+        with urllib.request.urlopen(f"{self.base}/preview/{token}/page.html") as response:
+            self.assertEqual(response.headers["Cache-Control"], "private, max-age=86400")
+        with self.assertRaises(urllib.error.HTTPError) as expired:
+            urllib.request.urlopen(f"{self.base}/preview/{'b' * 32}/page.html")
+        self.assertEqual(expired.exception.headers["Cache-Control"], "no-store")
 
     def test_write_requires_session_token(self) -> None:
         with self.assertRaises(urllib.error.HTTPError) as context:
@@ -113,14 +126,12 @@ class HttpTests(StudioHTTPTestCase):
         self.assertEqual(self.request("/api/state")["facts"]["categories"], {})
 
     def test_ai_job_cancellation_endpoint(self) -> None:
-        def fake_edit(*args):
-            cancelled = args[8]
+        def fake_send(self, chat_id, text, allow_edit, model, effort, selection, cancelled, name='Chat'):
             while not cancelled.is_set():
                 time.sleep(0.01)
-            from studio.openrouter import EditCancelled
-            raise EditCancelled()
-        with patch.object(self.server.openrouter, "change", side_effect=fake_edit):
-            job = self.request("/api/ai", "POST", {"presentation": "example", "scope": "slide", "slide": "opening", "instruction": "Test", "variant": "standard", "visualContext": False, "model": "vendor/test", "effort": "default"})["job"]
+            raise Cancelled()
+        with patch("studio.ai.routes.Assistant.send", fake_send):
+            job = self.request("/api/chat/message", "POST", {"message": "Test", "allowEdit": True, "model": "vendor/test", "effort": "default"})["job"]
             self.assertEqual(self.request("/api/ai/status?job=" + job)["status"], "running")
             self.request("/api/ai/cancel", "POST", {"job": job})
             for _ in range(50):
@@ -133,10 +144,10 @@ class HttpTests(StudioHTTPTestCase):
     def test_chat_receives_current_interface_selection(self) -> None:
         pid = self.request('/api/presentations', 'POST', {'name':'Welcome'})['id']
         received: list[dict] = []
-        def fake_chat(*args):
-            received.append(args[-1])
+        def fake_send(self, chat_id, text, allow_edit, model, effort, selection, cancelled, name='Chat'):
+            received.append(selection)
             return {'chat': 'temporary', 'answer': 'Okay.'}
-        with patch.object(self.server.openrouter, 'chat', side_effect=fake_chat):
+        with patch('studio.ai.routes.Assistant.send', fake_send):
             job = self.request('/api/chat/message', 'POST', {'message':'What is this slide?', 'model':'test/model', 'selection':{'presentation':pid,'variant':'standard','language':'en','slide':'opening'}})['job']
             for _ in range(70):
                 status = self.request('/api/ai/status?job=' + job)
@@ -147,12 +158,27 @@ class HttpTests(StudioHTTPTestCase):
         self.assertEqual(received, [{'presentation':pid,'variant':'standard','language':'en','slide':'opening'}])
 
     def test_temporary_api_key_for_model_browser(self) -> None:
-        with patch.object(self.server.openrouter, "models", return_value=[{"id": "vendor/vision", "name": "Vision", "imageInput": True}]) as models:
+        with patch.object(self.context.openrouter, "models", return_value=[{"id": "vendor/vision", "name": "Vision", "imageInput": True}]) as models:
             result = self.request("/api/models", "POST", {"key": "unsaved-secret"})
             self.assertEqual(result[0]["id"], "vendor/vision")
             models.assert_called_once_with("unsaved-secret")
-        self.assertFalse(self.server.openrouter.status()["hasKey"])
+        self.assertFalse(self.context.openrouter.status()["hasKey"])
 
 
-if __name__ == "__main__":
+    def test_editor_reads_saved_source_without_overwriting_draft(self) -> None:
+        pid = self.request('/api/presentations', 'POST', {'name':'Example'})['id']
+        saved_path = f'/api/source/saved?presentation={pid}'
+        initial = self.context.project.source(pid)
+        self.assertEqual(self.request(saved_path)['source'], '')
+        self.request('/api/save', 'POST', {})
+        self.assertEqual(self.request(saved_path)['source'], initial)
+        revised = initial.replace('## Example', '## Updated')
+        self.request('/api/source','POST',{'presentation':pid,'source':revised})
+        self.assertEqual(self.request(saved_path)['source'], initial)
+        self.assertEqual(self.request('/api/state?presentation=' + pid)['source'], revised)
+        self.request('/api/save','POST',{})
+        self.assertEqual(self.request(saved_path)['source'], revised)
+
+
+if __name__ == '__main__':
     unittest.main()

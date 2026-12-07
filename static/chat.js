@@ -18,7 +18,6 @@ async function refreshChatList(preferred = chatState.id) {
 
 function updateChatControls() {
   const chosen = Boolean(chatState.chat);
-  const history = chatState.chat?.messages || [];
   const busy = chatState.active || ui.busy;
   for (const id of ['chat-new','chat-save-as','chat-delete','chat-select']) {
     const button = $(id);
@@ -28,10 +27,7 @@ function updateChatControls() {
   $('chat-stop').hidden = !chatState.active;
   $('chat-send').hidden = chatState.active;
   $('chat-running').hidden = !chatState.active;
-  const includeChat = $('include-chat-context');
-  includeChat.disabled = !history.length || busy;
-  includeChat.parentElement.title = history.length ? 'Include messages from the selected AI Chat conversation in this editing request.' : 'Include messages from an AI Chat conversation in this editing request. Start a conversation in AI Chat first.';
-  if (!history.length) includeChat.checked = false;
+  $('chat-allow-edit').disabled = busy;
   updateReasoningOptions('chat');
 }
 
@@ -68,6 +64,14 @@ function renderChat() {
       assistant.className = 'chat-message assistant';
       assistant.textContent = history[i + 1].content;
       turn.append(assistant);
+      const changes = history[i + 1].changes || [];
+      if (changes.length) {
+        const summary = document.createElement('div');
+        summary.className = 'chat-changes';
+        summary.textContent = `Changed ${changes.length === 1 ? '1 file' : `${changes.length} files`}: ${changes.slice(0, 6).join(', ')}${changes.length > 6 ? ', …' : ''}`;
+        summary.title = changes.join('\n');
+        turn.append(summary);
+      }
     }
     const actions = document.createElement('div');
     actions.className = 'chat-turn-actions';
@@ -103,35 +107,56 @@ async function restoreChatTo(until) {
   await refreshChatList(chatState.id);
 }
 
-async function chatSend() {
-  if (chatState.active || ui.busy || !$('chat-prompt').value.trim() || !selectedModel('chat')) return;
-  const content = $('chat-prompt').value.trim();
+async function runChatJob(start, editing) {
   chatState.active = true;
-  updateChatControls();
+  if (editing) ui.busy = true;
+  updateActionState();
+  const working = editing ? 'Working…' : 'Generating…';
   try {
-    const started = await api('/api/chat/message', 'POST', {id:chatState.id,message:content,model:selectedModel('chat'),effort:selectedEffort('chat'),selection:{presentation:ui.presentation,variant:ui.variant,language:ui.language,slide:ui.slide}});
+    const started = await start();
     chatState.job = started.job;
-    $('chat-status').textContent = 'Generating…';
+    $('chat-status').textContent = working;
     while (true) {
       await new Promise((resolve) => setTimeout(resolve, 500));
       const job = await api(`/api/ai/status?job=${encodeURIComponent(chatState.job)}`);
       if (job.status === 'running' || job.status === 'stopping') {
-        $('chat-status').textContent = job.status === 'stopping' ? 'Stopping…' : 'Generating…';
+        $('chat-status').textContent = job.status === 'stopping' ? 'Stopping…' : working;
         continue;
       }
       if (job.status === 'complete') {
-        $('chat-prompt').value = '';
         $('chat-status').textContent = '';
         const id = job.result?.chat || chatState.id;
         await refreshChatList(id);
         await api('/api/session', 'POST', {chatId:id});
+        if (job.result?.changes?.length) await loadState(true);
       } else {
-        $('chat-status').textContent = job.status === 'cancelled' ? 'Cancelled' : (job.error || 'Chat failed');
+        $('chat-status').textContent = job.status === 'cancelled' ? 'Cancelled · No changes applied' : (job.error || 'The request failed');
       }
-      break;
+      return job;
     }
-  } catch (error) { $('chat-status').textContent = error.message; }
-  finally { chatState.active = false; chatState.job = ''; updateChatControls(); }
+  } catch (error) {
+    $('chat-status').textContent = error.message;
+    return {status: 'failed', error: error.message};
+  } finally {
+    chatState.active = false;
+    chatState.job = '';
+    if (editing) ui.busy = false;
+    updateActionState();
+  }
+}
+
+function chatSelection() {
+  return {presentation:ui.presentation, variant:ui.variant, language:ui.language, slide:ui.slide};
+}
+
+async function chatSend() {
+  if (chatState.active || ui.busy || !$('chat-prompt').value.trim() || !selectedModel('chat')) return;
+  const editing = $('chat-allow-edit').checked;
+  if (editing && (!confirmDiscardSource() || !confirmDiscardFactDraft() || !confirmDiscardScript() || !confirmDiscardRecipe())) return;
+  const content = $('chat-prompt').value.trim();
+  const job = await runChatJob(() => api('/api/chat/message', 'POST', {id:chatState.id, message:content, allowEdit:editing, model:selectedModel('chat'), effort:selectedEffort('chat'), selection:chatSelection()}), editing);
+  if (job.status === 'complete') $('chat-prompt').value = '';
+  updateChatControls();
 }
 
 function initChat() {

@@ -1,6 +1,6 @@
 'use strict';
 
-const modelState = {catalog: [], preferences: {edit: {model:'', effort:'default'}, chat:{model:'', effort:'default'}}, selections: {edit: {model:'', effort:'default'}, chat:{model:'', effort:'default'}}};
+const modelState = {catalog: [], preferences: {chat: {model:'', effort:'default'}}, selections: {chat: {model:'', effort:'default'}}};
 const reasoningChoices = ['none','minimal','low','medium','high','xhigh','max'];
 
 function selectedModel(kind) {
@@ -12,7 +12,7 @@ function selectedEffort(kind) {
 }
 
 function renderModelOptions() {
-  for (const kind of ['edit','chat']) {
+  for (const kind of ['chat']) {
     const select = $(`${kind}-model`);
     const chosen = modelState.selections[kind].model;
     select.replaceChildren(new Option('Choose model…', ''));
@@ -34,9 +34,9 @@ function updateReasoningOptions(kind) {
   for (const effort of efforts) select.add(new Option(effort === 'xhigh' ? 'Extra high' : effort[0].toUpperCase() + effort.slice(1), effort));
   if (!['default', ...efforts].includes(choice.effort)) choice.effort = 'default';
   select.value = choice.effort;
-  select.disabled = ui.busy || (kind === 'chat' && chatState.active) || !choice.model;
-  $(`${kind}-model`).disabled = ui.busy || (kind === 'chat' && chatState.active);
-  if (kind === 'chat') renderChatUsage();
+  select.disabled = ui.busy || chatState.active || !choice.model;
+  $(`${kind}-model`).disabled = ui.busy || chatState.active;
+  renderChatUsage();
 }
 
 async function refreshModelCatalog() {
@@ -52,7 +52,7 @@ async function persistModelSelection(kind) {
   modelState.preferences[kind] = {...current};
   try {
     await api('/api/session','POST',{[`${kind}Model`]:current.model,[`${kind}Effort`]:current.effort});
-    if (kind === 'chat' && chatState.id) {
+    if (chatState.id) {
       chatState.chat = await api('/api/chats/settings','POST',{id:chatState.id,model:current.model,effort:current.effort});
     }
   } catch (error) { toast(error.message); }
@@ -64,7 +64,7 @@ function setChatModelFromConversation(chat) {
 }
 
 async function initModelChoices(session) {
-  for (const kind of ['edit','chat']) {
+  for (const kind of ['chat']) {
     modelState.preferences[kind] = {model:session[`${kind}Model`] || '',effort:session[`${kind}Effort`] || 'default'};
     modelState.selections[kind] = {...modelState.preferences[kind]};
     $(`${kind}-model`).onchange = async (event) => {
